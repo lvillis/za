@@ -24,7 +24,6 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 fn temp_tool_home(label: &str) -> (PathBuf, ToolHome) {
@@ -555,16 +554,18 @@ fn render_batch_progress_line_shows_per_tool_download_state() {
 
     let line = render_batch_progress_line(
         "codex",
-        BatchProgressStatus::Downloading {
+        BatchProgressStatus::Downloading(source::DownloadProgress {
             downloaded: 42 * 1024 * 1024,
             total_bytes: Some(84 * 1024 * 1024),
-            elapsed: Duration::from_secs(10),
-        },
+            bytes_per_second: 4.2 * 1024.0 * 1024.0,
+            retries: 2,
+        }),
     );
 
     assert!(line.contains("codex"));
     assert!(line.contains("42.0 MiB / 84.0 MiB"));
     assert!(line.contains("4.2 MiB/s"));
+    assert!(line.contains("2 retries"));
 }
 
 #[test]
@@ -620,16 +621,28 @@ fn split_no_proxy_rules_ignores_empty_entries() {
 
 #[test]
 fn render_download_progress_with_total_includes_percentage() {
-    let line = source::render_download_progress(512, Some(1024), Duration::from_secs(1));
+    let line = source::DownloadProgress {
+        downloaded: 512,
+        total_bytes: Some(1024),
+        bytes_per_second: 512.0,
+        retries: 0,
+    }
+    .to_string();
     assert!(line.contains("50.0%"));
     assert!(line.contains("/ 1.0 KiB"));
 }
 
 #[test]
 fn render_download_progress_without_total_omits_percentage() {
-    let line = source::render_download_progress(512, None, Duration::from_secs(1));
+    let line = source::DownloadProgress {
+        downloaded: 512,
+        total_bytes: None,
+        bytes_per_second: 512.0,
+        retries: 0,
+    }
+    .to_string();
     assert!(!line.contains('%'));
-    assert!(line.contains("download:"));
+    assert_eq!(line, "512 B (512 B/s)");
 }
 
 #[test]

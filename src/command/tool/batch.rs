@@ -403,8 +403,8 @@ fn materialize_tool_batch_parallel(
     let out: Arc<Mutex<Vec<BatchInstallResult>>> = Arc::new(Mutex::new(Vec::new()));
     let progress_sink = progress_ui.as_ref().map(|progress| {
         let progress = Arc::clone(progress);
-        Arc::new(move |event: source::DownloadProgress| {
-            progress.record_download(event);
+        Arc::new(move |name: &str, event| {
+            progress.set_tool_status(name, BatchProgressStatus::Downloading(event));
         }) as source::DownloadProgressSink
     });
 
@@ -551,20 +551,6 @@ impl BatchProgressUi {
         }))
     }
 
-    fn record_download(&self, event: source::DownloadProgress) {
-        if event.finished {
-            return;
-        }
-        self.set_tool_status(
-            &event.tool,
-            BatchProgressStatus::Downloading {
-                downloaded: event.downloaded,
-                total_bytes: event.total_bytes,
-                elapsed: event.elapsed,
-            },
-        );
-    }
-
     fn finish_tool(&self, tool_name: &str, status: BatchProgressTerminalStatus) {
         let completed = self.mark_completed();
         self.header.set_message(render_batch_progress_header(
@@ -606,11 +592,7 @@ impl BatchProgressUi {
 #[derive(Clone, Copy)]
 pub(super) enum BatchProgressStatus {
     Preparing,
-    Downloading {
-        downloaded: u64,
-        total_bytes: Option<u64>,
-        elapsed: Duration,
-    },
+    Downloading(source::DownloadProgress),
 }
 
 #[derive(Clone, Copy)]
@@ -664,14 +646,7 @@ pub(super) fn render_batch_progress_header(
 pub(super) fn render_batch_progress_line(tool_name: &str, status: BatchProgressStatus) -> String {
     match status {
         BatchProgressStatus::Preparing => format!("{tool_name:<12} preparing"),
-        BatchProgressStatus::Downloading {
-            downloaded,
-            total_bytes,
-            elapsed,
-        } => format!(
-            "{tool_name:<12} {}",
-            source::render_download_progress_brief(downloaded, total_bytes, elapsed)
-        ),
+        BatchProgressStatus::Downloading(progress) => format!("{tool_name:<12} {progress}"),
     }
 }
 
@@ -918,6 +893,9 @@ fn tool_summary_token(count: usize, label: &str, tone: &str) -> String {
 }
 
 fn format_batch_error(err: &anyhow::Error, compact: bool) -> String {
+    if compact && let Some(saved) = err.downcast_ref::<source::SavedDownload>() {
+        return format!("{saved} ({})", source::summarize_retryable_error(err));
+    }
     let chain = format!("{err:#}");
     if compact && chain.chars().count() > 160 {
         return text_render::truncate_end(&err.root_cause().to_string(), 160);

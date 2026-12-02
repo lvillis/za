@@ -1118,6 +1118,10 @@ impl ToolHome {
         self.current_dir.join(LOCK_FILE)
     }
 
+    fn download_checkpoints_dir(&self) -> PathBuf {
+        self.current_dir.join(".downloads")
+    }
+
     fn self_update_backup_dir(&self) -> PathBuf {
         self.current_dir.join(SELF_UPDATE_BACKUP_DIR)
     }
@@ -1146,6 +1150,9 @@ impl ToolLock {
                         .with_context(|| format!("acquire lock {}", lock_path.display()));
                 }
             }
+        }
+        if let Err(err) = source::collect_download_checkpoints(&home.download_checkpoints_dir()) {
+            eprintln!("warning: could not clean download checkpoints: {err}");
         }
         Ok(Self { _file: file })
     }
@@ -1473,6 +1480,7 @@ fn materialize_install_plan(
                     format!("fetching `{}` {}", tool.name, tool.version),
                 );
                 let src = match resolve_install_source(
+                    home,
                     tool,
                     options.proxy_scope,
                     options.download_display,

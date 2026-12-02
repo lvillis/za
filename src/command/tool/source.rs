@@ -1,3 +1,5 @@
+mod checkpoint;
+
 use super::policy::{GithubReleaseTrack, GithubReleaseVerification, ToolLayout};
 use super::*;
 use crate::command::http::build_client as build_shared_http_client;
@@ -6,6 +8,8 @@ use crate::command::http::{
     proxy_env_keys_for_scheme as shared_proxy_env_keys_for_scheme,
     split_no_proxy_rules as shared_split_no_proxy_rules,
 };
+use checkpoint::DownloadCheckpoint;
+pub(super) use checkpoint::collect_download_checkpoints;
 use flate2::read::GzDecoder;
 use semver::Version;
 use serde::de::DeserializeOwned;
@@ -28,6 +32,7 @@ const PARALLEL_DOWNLOAD_MIN_PART_BYTES: u64 = 1024 * 1024;
 const PARALLEL_DOWNLOAD_MAX_PARTS: usize = 4;
 // Each range request has its own timeout. Bound the bytes covered by that deadline.
 const RANGE_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_CONSECUTIVE_RANGE_FAILURES: u32 = 6;
 const SINGLE_STREAM_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const HTTP_TRANSIENT_RETRY_MAX_ATTEMPTS: usize = 3;
 const HTTP_TRANSIENT_RETRY_BASE_DELAY_MS: u64 = 200;
@@ -56,15 +61,14 @@ impl DownloadProgressReporter {
     }
 }
 
-pub(super) type DownloadProgressSink = Arc<dyn Fn(DownloadProgress) + Send + Sync + 'static>;
+pub(super) type DownloadProgressSink = Arc<dyn Fn(&str, DownloadProgress) + Send + Sync + 'static>;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(super) struct DownloadProgress {
-    pub(super) tool: String,
     pub(super) downloaded: u64,
     pub(super) total_bytes: Option<u64>,
-    pub(super) elapsed: Duration,
-    pub(super) finished: bool,
+    pub(super) bytes_per_second: f64,
+    pub(super) retries: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -90,15 +94,17 @@ impl<'a> DownloadFeedback<'a> {
         self.shows_progress() || self.reporter.is_some()
     }
 
-    fn progress_bar(self, total_bytes: Option<u64>) -> Option<ProgressBar> {
+    fn progress_bar(self, initial: DownloadProgress) -> Option<ProgressBar> {
         if !self.shows_progress() || !io::stderr().is_terminal() {
             return None;
         }
-        new_download_progress_bar(ProgressDrawTarget::stderr(), total_bytes)
+        new_download_progress_bar(ProgressDrawTarget::stderr(), initial)
     }
 
-    fn reporter(self) -> Option<&'a DownloadProgressReporter> {
-        self.reporter
+    fn report(self, progress: DownloadProgress) {
+        if let Some(reporter) = self.reporter {
+            (reporter.sink)(&reporter.tool, progress);
+        }
     }
 }
 
@@ -106,6 +112,12 @@ impl<'a> DownloadFeedback<'a> {
 struct DownloadRange {
     start: u64,
     end: u64,
+}
+
+impl DownloadRange {
+    fn part_name(self) -> String {
+        format!("{}-{}.part", self.start, self.end)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,24 +216,6 @@ pub(super) fn cleanup_stale_temp_dirs() -> usize {
     removed
 }
 
-fn emit_download_progress(
-    reporter: Option<&DownloadProgressReporter>,
-    downloaded: u64,
-    total_bytes: Option<u64>,
-    elapsed: Duration,
-    finished: bool,
-) {
-    if let Some(reporter) = reporter {
-        (reporter.sink)(DownloadProgress {
-            tool: reporter.tool.clone(),
-            downloaded,
-            total_bytes,
-            elapsed,
-            finished,
-        });
-    }
-}
-
 fn matched_temp_prefix(name: &str) -> Option<&'static str> {
     TEMP_DIR_PREFIXES
         .iter()
@@ -284,6 +278,7 @@ pub(super) fn resolve_requested_version(
 }
 
 pub(super) fn resolve_install_source(
+    home: &ToolHome,
     tool: &ToolRef,
     proxy_scope: za_config::ProxyScope,
     display: DownloadDisplay,
@@ -305,15 +300,9 @@ pub(super) fn resolve_install_source(
         );
     };
 
-    download_from_github_release(
-        tool,
-        policy.layout,
-        release,
-        proxy_scope,
-        display,
-        progress_reporter.as_ref(),
-    )
-    .with_context(|| format!("resolve GitHub Release source for `{}`", tool.name))
+    let feedback = DownloadFeedback::new(display, progress_reporter.as_ref());
+    download_from_github_release(home, tool, policy.layout, release, proxy_scope, feedback)
+        .with_context(|| format!("resolve GitHub Release source for `{}`", tool.name))
 }
 
 pub(super) fn preview_install_source(
@@ -666,12 +655,12 @@ fn prerelease_channel_matches(version: &Version, channel: &str) -> bool {
 }
 
 fn download_from_github_release(
+    home: &ToolHome,
     tool: &ToolRef,
     layout: ToolLayout,
     release_policy: GithubReleasePolicy,
     proxy_scope: za_config::ProxyScope,
-    display: DownloadDisplay,
-    progress_reporter: Option<&DownloadProgressReporter>,
+    feedback: DownloadFeedback<'_>,
 ) -> Result<PullSource> {
     let (asset, expected_sha256) = resolve_github_release_asset(tool, release_policy, proxy_scope)?;
 
@@ -679,10 +668,11 @@ fn download_from_github_release(
         ToolLayout::Binary => DownloadExtractionMode::PrimaryEntry(tool),
         ToolLayout::Package => DownloadExtractionMode::KeepArchive,
     };
-    let feedback = DownloadFeedback::new(display, progress_reporter);
+    let checkpoint_dir = home.download_checkpoints_dir().join(&tool.name);
     download_from_url(
         &asset.browser_download_url,
         expected_sha256.as_deref(),
+        Some(&checkpoint_dir),
         proxy_scope,
         extraction,
         feedback,
@@ -915,7 +905,11 @@ where
 }
 
 fn wait_before_http_retry(attempt: usize) -> Result<()> {
-    let until = Instant::now() + transient_http_retry_backoff(attempt);
+    wait_for_backoff(transient_http_retry_backoff(attempt))
+}
+
+fn wait_for_backoff(delay: Duration) -> Result<()> {
+    let until = Instant::now() + delay;
     while let Some(left) = until.checked_duration_since(Instant::now()) {
         ensure_not_interrupted()?;
         thread::sleep(left.min(INTERRUPT_POLL_INTERVAL));
@@ -927,7 +921,7 @@ fn transient_http_retry_backoff(attempt: usize) -> Duration {
     Duration::from_millis(HTTP_TRANSIENT_RETRY_BASE_DELAY_MS.saturating_mul(attempt.max(1) as u64))
 }
 
-fn summarize_retryable_error(err: &anyhow::Error) -> String {
+pub(super) fn summarize_retryable_error(err: &anyhow::Error) -> String {
     for cause in err.chain() {
         if let Some(io_err) = cause.downcast_ref::<io::Error>() {
             return match io_err.kind() {
@@ -962,6 +956,7 @@ fn summarize_reqx_retryable_error(err: &reqx::Error) -> String {
             reqx::TimeoutPhase::ResponseBody => "response read timed out".to_string(),
             _ => truncate_for_log(&err.to_string(), 120),
         },
+        reqx::Error::DeadlineExceeded { .. } => "request deadline exceeded".to_string(),
         reqx::Error::ReadBody { .. } => "response body read failed".to_string(),
         _ => truncate_for_log(&err.to_string(), 120),
     }
@@ -1012,7 +1007,8 @@ fn is_retryable_reqx_error(err: &reqx::Error) -> bool {
             phase,
             reqx::TimeoutPhase::Transport | reqx::TimeoutPhase::ResponseBody
         ),
-        reqx::Error::ReadBody { .. } => true,
+        reqx::Error::HttpStatus { status, .. } => matches!(status, 408 | 500 | 502 | 503 | 504),
+        reqx::Error::DeadlineExceeded { .. } | reqx::Error::ReadBody { .. } => true,
         _ => false,
     }
 }
@@ -1189,6 +1185,7 @@ pub(super) fn parse_github_sha256_digest(digest: &str) -> Option<String> {
 fn download_from_url(
     url: &str,
     expected_sha256: Option<&str>,
+    checkpoint_dir: Option<&Path>,
     proxy_scope: za_config::ProxyScope,
     extraction: DownloadExtractionMode<'_>,
     feedback: DownloadFeedback<'_>,
@@ -1204,14 +1201,12 @@ fn download_from_url(
         if feedback.is_detailed() {
             eprintln!("download: probing server capabilities for `{asset_name}`");
         }
-        let probe = probe_parallel_download_support(&client, &url_parts.path_and_query).unwrap_or(
-            DownloadProbe {
-                total_bytes: 0,
-                range_supported: false,
-            },
-        );
+        let probe = retry_transient_http_operation("download", "range probe", || {
+            probe_parallel_download_support(&client, &url_parts.path_and_query)
+        })?;
         let total_bytes = (probe.total_bytes > 0).then_some(probe.total_bytes);
 
+        let mut checkpoint = None;
         if let Some(plan) = build_parallel_download_plan(probe.total_bytes, probe.range_supported) {
             if feedback.is_detailed() {
                 eprintln!(
@@ -1220,10 +1215,22 @@ fn download_from_url(
                     format_bytes_u64(plan.total_bytes)
                 );
             }
+            if let (Some(path), Some(digest)) = (checkpoint_dir, expected_sha256) {
+                match DownloadCheckpoint::open(path, digest, plan) {
+                    Ok(saved) => checkpoint = saved,
+                    Err(err) => {
+                        let msg = format!("checkpoint unavailable ({err}); using temporary files");
+                        if !report_retry(msg.clone()) && feedback.shows_progress() {
+                            eprintln!("download: {msg}");
+                        }
+                    }
+                }
+            }
+
             match download_to_path_parallel(
                 &url_parts,
-                url,
                 &asset_path,
+                checkpoint.as_ref(),
                 proxy_scope,
                 plan,
                 feedback,
@@ -1262,7 +1269,11 @@ fn download_from_url(
         ensure_not_interrupted()?;
 
         if let Some(expected_sha256) = expected_sha256 {
-            verify_sha256_file(&asset_path, expected_sha256)?;
+            let verified = verify_sha256_file(&asset_path, expected_sha256);
+            if let Some(checkpoint) = checkpoint {
+                fs::remove_dir_all(&checkpoint.path).context("clear download checkpoint")?;
+            }
+            verified?;
             if feedback.is_detailed() {
                 eprintln!("verify: sha256 ok");
             }
@@ -1301,11 +1312,19 @@ fn download_from_url(
     })();
 
     if run.is_err() {
-        emit_download_progress(feedback.reporter(), 0, None, Duration::ZERO, true);
         unregister_temp_dir(&download_root);
         let _ = fs::remove_dir_all(&download_root);
     }
     run
+}
+
+#[derive(Debug)]
+pub(super) struct SavedDownload(u64);
+
+impl std::fmt::Display for SavedDownload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} saved; rerun to resume", format_bytes_u64(self.0))
+    }
 }
 
 fn retry_single_stream_after_parallel_failure(
@@ -1348,13 +1367,22 @@ fn build_download_request(
     Ok(req)
 }
 
-fn probe_parallel_download_support(client: &Client, path_and_query: &str) -> Option<DownloadProbe> {
+fn probe_parallel_download_support(client: &Client, path_and_query: &str) -> Result<DownloadProbe> {
     let range = DownloadRange { start: 0, end: 0 };
-    let req = build_download_request(client, path_and_query, Some(range)).ok()?;
-    let resp = network::wait_for(move || req.send_stream()).ok()?;
+    let req = build_download_request(client, path_and_query, Some(range))?;
+    let resp = match network::wait_for(move || req.send_stream()) {
+        Ok(resp) => resp,
+        Err(err) if range_rejected(&err) => {
+            return Ok(DownloadProbe {
+                total_bytes: 0,
+                range_supported: false,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     let status = resp.status();
     if status != 206 {
-        return Some(DownloadProbe {
+        return Ok(DownloadProbe {
             total_bytes: 0,
             range_supported: false,
         });
@@ -1363,11 +1391,22 @@ fn probe_parallel_download_support(client: &Client, path_and_query: &str) -> Opt
         .headers()
         .get("content-range")
         .and_then(|value| value.to_str().ok())
-        .and_then(parse_content_range_total)?;
-    Some(DownloadProbe {
+        .and_then(parse_content_range_total)
+        .unwrap_or(0);
+    Ok(DownloadProbe {
         total_bytes,
         range_supported: true,
     })
+}
+
+fn range_rejected(err: &anyhow::Error) -> bool {
+    matches!(
+        err.downcast_ref::<reqx::Error>(),
+        Some(reqx::Error::HttpStatus {
+            status: 400 | 416,
+            ..
+        })
+    )
 }
 
 fn parse_content_range_total(value: &str) -> Option<u64> {
@@ -1466,258 +1505,197 @@ fn download_to_path_single_once(
 
     let mut out = File::create(asset_path)
         .with_context(|| format!("create downloaded file {}", asset_path.display()))?;
-    let mut downloaded = 0_u64;
-    let start = Instant::now();
-    let mut last_report = Instant::now();
-    let print_progress = feedback.shows_progress();
-    let track_progress = feedback.tracks_progress();
-    let progress_bar = feedback.progress_bar(total_bytes);
-    if track_progress {
-        emit_download_progress(
-            feedback.reporter(),
-            downloaded,
-            total_bytes,
-            start.elapsed(),
-            false,
-        );
-    }
-    let chunks = network::chunks(resp, DOWNLOAD_READ_CHUNK_SIZE);
-    while let Some(bytes) = chunks
-        .next_chunk()
-        .with_context(|| format!("read bytes from `{url}`"))?
-    {
-        out.write_all(&bytes)
-            .with_context(|| format!("write downloaded file {}", asset_path.display()))?;
-        downloaded = downloaded.saturating_add(bytes.len() as u64);
-        if track_progress {
-            report_download_progress(
-                &mut last_report,
-                DownloadProgressReport {
-                    downloaded,
-                    total_bytes,
-                    elapsed: start.elapsed(),
-                    finished: false,
-                    progress_bar: progress_bar.as_ref(),
-                    print_line: print_progress,
-                    progress_reporter: feedback.reporter(),
-                },
-            );
+    with_download_progress(0, total_bytes, feedback, |progress| {
+        let mut downloaded = 0;
+        let chunks = network::chunks(resp, DOWNLOAD_READ_CHUNK_SIZE);
+        while let Some(bytes) = chunks
+            .next_chunk()
+            .with_context(|| format!("read bytes from `{url}`"))?
+        {
+            out.write_all(&bytes)
+                .with_context(|| format!("write downloaded file {}", asset_path.display()))?;
+            downloaded += bytes.len() as u64;
+            progress.bytes.store(downloaded, Ordering::Relaxed);
         }
-    }
-    if let Some(total_bytes) = total_bytes
-        && downloaded != total_bytes
-    {
-        bail!(
-            "download from `{url}` ended after {} bytes, expected {} bytes",
-            downloaded,
-            total_bytes
-        );
-    }
-    out.flush()
-        .with_context(|| format!("flush downloaded file {}", asset_path.display()))?;
-    if track_progress {
-        report_download_progress(
-            &mut last_report,
-            DownloadProgressReport {
-                downloaded,
-                total_bytes,
-                elapsed: start.elapsed(),
-                finished: true,
-                progress_bar: progress_bar.as_ref(),
-                print_line: print_progress,
-                progress_reporter: feedback.reporter(),
-            },
-        );
-    }
-    Ok(())
+        if let Some(total) = total_bytes
+            && downloaded != total
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("download from `{url}` ended after {downloaded} bytes, expected {total}"),
+            )
+            .into());
+        }
+        out.flush()
+            .with_context(|| format!("flush downloaded file {}", asset_path.display()))
+    })
 }
 
 fn download_to_path_parallel(
     url_parts: &UrlParts,
-    url: &str,
     asset_path: &Path,
+    checkpoint: Option<&DownloadCheckpoint>,
     proxy_scope: za_config::ProxyScope,
     plan: ParallelDownloadPlan,
     feedback: DownloadFeedback<'_>,
 ) -> Result<(), ParallelDownloadError> {
-    let part_paths = split_download_ranges(plan)
-        .into_iter()
-        .enumerate()
-        .map(|(index, range)| {
-            (
-                index,
-                range,
-                asset_path.with_extension(format!("part-{index}")),
-            )
-        })
-        .collect::<Vec<_>>();
-    let start = Instant::now();
-    let progress = Arc::new(AtomicU64::new(0));
-    let reporter_stop = Arc::new(AtomicBool::new(false));
-    let total_bytes = Some(plan.total_bytes);
-    let print_progress = feedback.shows_progress();
-    let track_progress = feedback.tracks_progress();
-    let progress_bar = feedback.progress_bar(total_bytes);
-
-    let mut reporter = track_progress.then(|| {
-        spawn_parallel_download_reporter(
-            Arc::clone(&progress),
-            Arc::clone(&reporter_stop),
-            total_bytes,
-            start,
-            progress_bar.clone(),
-            print_progress,
-            feedback.reporter().cloned(),
-        )
-    });
-
-    let handles = part_paths
-        .clone()
-        .into_iter()
-        .map(|(index, range, part_path)| {
-            let base_url = url_parts.base_url.clone();
-            let path_and_query = url_parts.path_and_query.clone();
-            let progress = Arc::clone(&progress);
-            let reporter_stop = Arc::clone(&reporter_stop);
-            thread::spawn(move || {
-                let result = download_range_part(
-                    &base_url,
-                    &path_and_query,
-                    range,
-                    &part_path,
-                    proxy_scope,
-                    RangeTransfer {
-                        progress: &progress,
-                        stop: &reporter_stop,
-                        total_bytes: plan.total_bytes,
-                    },
-                );
-                if result.is_err() {
-                    reporter_stop.store(true, Ordering::SeqCst);
-                }
-                result.map(|_| (index, part_path))
-            })
-        })
-        .collect::<Vec<_>>();
-
-    let mut ordered_parts = vec![PathBuf::new(); part_paths.len()];
-    let mut failure = None;
-    for handle in handles {
-        match handle.join() {
-            Ok(Ok((index, part_path))) => ordered_parts[index] = part_path,
-            Ok(Err(err)) => {
-                failure.get_or_insert(err);
-            }
-            Err(_) => {
-                reporter_stop.store(true, Ordering::SeqCst);
-                failure.get_or_insert_with(|| {
-                    ParallelDownloadError::Failed(anyhow!(
-                        "parallel download worker panicked for `{url}`"
-                    ))
-                });
-            }
+    let part_dir = match checkpoint {
+        Some(checkpoint) => &checkpoint.path,
+        None => asset_path
+            .parent()
+            .context("missing download directory")
+            .map_err(ParallelDownloadError::Failed)?,
+    };
+    let mut parts = Vec::with_capacity(plan.parts);
+    let mut ordered_paths = Vec::with_capacity(plan.parts);
+    let mut initial = 0;
+    for range in split_download_ranges(plan) {
+        let path = part_dir.join(range.part_name());
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .with_context(|| format!("open partial download {}", path.display()))
+            .map_err(ParallelDownloadError::Failed)?;
+        let mut len = file
+            .metadata()
+            .map_err(|e| ParallelDownloadError::Failed(e.into()))?
+            .len();
+        if len > range.end - range.start + 1 {
+            file.set_len(0)
+                .map_err(|e| ParallelDownloadError::Failed(e.into()))?;
+            len = 0;
+        }
+        initial += len;
+        parts.push((range, len, file));
+        ordered_paths.push(path);
+    }
+    if initial > 0 {
+        let message = format!("resuming from {}", format_bytes_u64(initial));
+        if !report_retry(message.clone()) && feedback.shows_progress() {
+            eprintln!("download: {message}");
         }
     }
+    let stop = AtomicBool::new(false);
+    with_download_progress(initial, Some(plan.total_bytes), feedback, |progress| {
+        thread::scope(|scope| {
+            let handles = parts
+                .into_iter()
+                .map(|(range, len, file)| {
+                    let stop = &stop;
+                    scope.spawn(move || {
+                        let result = download_range_part(
+                            url_parts,
+                            range,
+                            len,
+                            file,
+                            proxy_scope,
+                            RangeTransfer {
+                                progress,
+                                stop,
+                                total_bytes: plan.total_bytes,
+                            },
+                        );
+                        if result.is_err() {
+                            stop.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    })
+                })
+                .collect::<Vec<_>>();
 
-    reporter_stop.store(true, Ordering::SeqCst);
-    if let Some(reporter) = reporter.take() {
-        let _ = reporter.join();
-    }
-    if let Some(err) = failure {
-        cleanup_parallel_part_files(&part_paths);
-        return Err(err);
-    }
-    merge_parallel_part_files(&ordered_parts, asset_path).map_err(ParallelDownloadError::Failed)?;
-    cleanup_parallel_part_files(&part_paths);
-    if track_progress {
-        let mut last_report = Instant::now();
-        report_download_progress(
-            &mut last_report,
-            DownloadProgressReport {
-                downloaded: progress.load(Ordering::SeqCst),
-                total_bytes,
-                elapsed: start.elapsed(),
-                finished: true,
-                progress_bar: progress_bar.as_ref(),
-                print_line: print_progress,
-                progress_reporter: feedback.reporter(),
-            },
-        );
-    }
+            let mut failure = None;
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        failure.get_or_insert(err);
+                    }
+                    Err(_) => {
+                        stop.store(true, Ordering::SeqCst);
+                        failure.get_or_insert_with(|| {
+                            ParallelDownloadError::Failed(anyhow!(
+                                "parallel download worker panicked"
+                            ))
+                        });
+                    }
+                }
+            }
 
+            match failure {
+                Some(ParallelDownloadError::Failed(err)) => {
+                    let saved = progress.bytes.load(Ordering::Relaxed);
+                    let err = if checkpoint.is_some() && saved > 0 && is_retryable_http_error(&err)
+                    {
+                        err.context(SavedDownload(saved))
+                    } else {
+                        err
+                    };
+                    Err(ParallelDownloadError::Failed(err))
+                }
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
+    })?;
+    merge_parallel_part_files(&ordered_paths, asset_path).map_err(ParallelDownloadError::Failed)?;
+    if checkpoint.is_none() {
+        for path in ordered_paths {
+            let _ = fs::remove_file(path);
+        }
+    }
     Ok(())
 }
 
-fn spawn_parallel_download_reporter(
-    progress: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    total_bytes: Option<u64>,
-    start: Instant,
-    progress_bar: Option<ProgressBar>,
-    print_line: bool,
-    progress_reporter: Option<DownloadProgressReporter>,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut last_report = Instant::now();
-        emit_download_progress(
-            progress_reporter.as_ref(),
-            progress.load(Ordering::SeqCst),
-            total_bytes,
-            start.elapsed(),
-            false,
-        );
-        while !stop.load(Ordering::SeqCst) {
-            report_download_progress(
-                &mut last_report,
-                DownloadProgressReport {
-                    downloaded: progress.load(Ordering::SeqCst),
-                    total_bytes,
-                    elapsed: start.elapsed(),
-                    finished: false,
-                    progress_bar: progress_bar.as_ref(),
-                    print_line,
-                    progress_reporter: progress_reporter.as_ref(),
-                },
-            );
-            thread::sleep(Duration::from_millis(150));
-        }
-    })
-}
-
 struct RangeTransfer<'a> {
-    progress: &'a AtomicU64,
+    progress: &'a TransferProgress,
     stop: &'a AtomicBool,
     total_bytes: u64,
 }
 
 fn download_range_part(
-    base_url: &str,
-    path_and_query: &str,
+    url_parts: &UrlParts,
     range: DownloadRange,
-    part_path: &Path,
+    len: u64,
+    mut out: File,
     proxy_scope: za_config::ProxyScope,
     transfer: RangeTransfer<'_>,
 ) -> Result<(), ParallelDownloadError> {
-    let client = build_http_client(base_url, "za-tool-manager", true, proxy_scope)
+    let mut next = range.start + len;
+    if next > range.end {
+        return Ok(());
+    }
+    let client = build_http_client(&url_parts.base_url, "za-tool-manager", true, proxy_scope)
         .map_err(ParallelDownloadError::Failed)?;
-    let mut out = File::create(part_path)
-        .with_context(|| format!("create partial file {}", part_path.display()))
-        .map_err(ParallelDownloadError::Failed)?;
-    let mut next = range.start;
     while next <= range.end && !transfer.stop.load(Ordering::Relaxed) {
         let end = next.saturating_add(RANGE_REQUEST_BYTES - 1).min(range.end);
-        for attempt in 1..=HTTP_TRANSIENT_RETRY_MAX_ATTEMPTS {
+        let mut failures = 0u32;
+        loop {
             ensure_not_interrupted().map_err(ParallelDownloadError::Failed)?;
             if transfer.stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            match read_range_to_file(&client, path_and_query, &mut next, end, &mut out, &transfer) {
-                Err(ParallelDownloadError::Failed(err))
-                    if next <= end
-                        && attempt < HTTP_TRANSIENT_RETRY_MAX_ATTEMPTS
-                        && is_retryable_http_error(&err) =>
-                {
-                    wait_before_http_retry(attempt).map_err(ParallelDownloadError::Failed)?;
+            let before = next;
+            match read_range_to_file(
+                &client,
+                &url_parts.path_and_query,
+                &mut next,
+                end,
+                &mut out,
+                &transfer,
+            ) {
+                Err(ParallelDownloadError::Failed(err)) if is_retryable_http_error(&err) => {
+                    if next > before {
+                        failures = 0;
+                    } else {
+                        failures += 1;
+                    }
+                    if failures >= MAX_CONSECUTIVE_RANGE_FAILURES {
+                        return Err(ParallelDownloadError::Failed(err));
+                    }
+                    transfer.progress.retries.fetch_add(1, Ordering::Relaxed);
+                    wait_for_backoff(Duration::from_secs(1 << failures.saturating_sub(1)))
+                        .map_err(ParallelDownloadError::Failed)?;
                 }
                 result => {
                     result?;
@@ -1742,9 +1720,15 @@ fn read_range_to_file(
     let range = DownloadRange { start: *next, end };
     let req =
         build_download_request(client, path, Some(range)).map_err(ParallelDownloadError::Failed)?;
-    let resp = network::wait_for(move || req.send_stream())
-        .with_context(|| format!("fetch bytes {}-{end} from {path}", range.start))
-        .map_err(ParallelDownloadError::Failed)?;
+    let resp = match network::wait_for(move || req.send_stream()) {
+        Ok(resp) => resp,
+        Err(err) if range_rejected(&err) => return Err(ParallelDownloadError::Unsupported),
+        Err(err) => {
+            return Err(ParallelDownloadError::Failed(
+                err.context(format!("fetch bytes {}-{end} from {path}", range.start)),
+            ));
+        }
+    };
     if resp.status() == 200 || resp.status() == 416 {
         return Err(ParallelDownloadError::Unsupported);
     }
@@ -1786,7 +1770,10 @@ fn read_range_to_file(
             .context("write downloaded range")
             .map_err(ParallelDownloadError::Failed)?;
         *next += n as u64;
-        transfer.progress.fetch_add(n as u64, Ordering::Relaxed);
+        transfer
+            .progress
+            .bytes
+            .fetch_add(n as u64, Ordering::Relaxed);
     }
     Ok(())
 }
@@ -1812,12 +1799,6 @@ fn merge_parallel_part_files(part_paths: &[PathBuf], asset_path: &Path) -> Resul
     out.flush()
         .with_context(|| format!("flush downloaded file {}", asset_path.display()))?;
     Ok(())
-}
-
-fn cleanup_parallel_part_files(parts: &[(usize, DownloadRange, PathBuf)]) {
-    for (_, _, part_path) in parts {
-        let _ = fs::remove_file(part_path);
-    }
 }
 
 #[cfg(test)]
@@ -1899,72 +1880,49 @@ fn format_bytes_f64(bytes: f64) -> String {
 
 fn new_download_progress_bar(
     target: ProgressDrawTarget,
-    total_bytes: Option<u64>,
+    initial: DownloadProgress,
 ) -> Option<ProgressBar> {
     let bar = ProgressBar::with_draw_target(None, target);
     if bar.is_hidden() {
         return None;
     }
     bar.set_style(ProgressStyle::with_template("{wide_msg}").expect("download template"));
-    bar.set_message(render_download_progress(0, total_bytes, Duration::ZERO));
+    bar.set_message(format!("download: {initial}"));
     Some(bar)
 }
 
-pub(super) fn render_download_progress(
-    downloaded: u64,
-    total_bytes: Option<u64>,
-    elapsed: Duration,
-) -> String {
-    format!(
-        "download: {}",
-        render_download_progress_brief(downloaded, total_bytes, elapsed)
-    )
-}
-
-pub(super) fn render_download_progress_brief(
-    downloaded: u64,
-    total_bytes: Option<u64>,
-    elapsed: Duration,
-) -> String {
-    let rate = if elapsed.is_zero() {
-        0.0
-    } else {
-        downloaded as f64 / elapsed.as_secs_f64()
-    };
-
-    match total_bytes {
-        Some(total) if total > 0 => {
-            let pct = (downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
-            format!(
-                "{} / {} ({pct:.1}%, {}/s)",
-                format_bytes_u64(downloaded),
-                format_bytes_u64(total),
-                format_bytes_f64(rate)
-            )
+impl std::fmt::Display for DownloadProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let size = format_bytes_u64(self.downloaded);
+        let speed = format_bytes_f64(self.bytes_per_second);
+        if let Some(total) = self.total_bytes.filter(|&n| n > 0) {
+            let pct = (self.downloaded as f64 / total as f64 * 100.0).clamp(0.0, 100.0);
+            write!(
+                f,
+                "{size} / {} ({pct:.1}%, {speed}/s)",
+                format_bytes_u64(total)
+            )?;
+        } else {
+            write!(f, "{size} ({speed}/s)")?;
         }
-        _ => format!(
-            "{} ({}/s)",
-            format_bytes_u64(downloaded),
-            format_bytes_f64(rate)
-        ),
+        match self.retries {
+            0 => Ok(()),
+            1 => f.write_str(" · 1 retry"),
+            n => write!(f, " · {n} retries"),
+        }
     }
 }
 
-struct DownloadProgressReport<'a> {
-    downloaded: u64,
-    total_bytes: Option<u64>,
-    elapsed: Duration,
-    finished: bool,
-    progress_bar: Option<&'a ProgressBar>,
-    print_line: bool,
-    progress_reporter: Option<&'a DownloadProgressReporter>,
-}
-
-impl DownloadProgressReport<'_> {
-    fn write_line(&self, mut output: impl Write) -> io::Result<()> {
-        let line = render_download_progress(self.downloaded, self.total_bytes, self.elapsed);
-        if let Some(bar) = self.progress_bar {
-            if !self.finished {
+impl DownloadProgress {
+    fn write_line(
+        self,
+        bar: Option<&ProgressBar>,
+        finished: bool,
+        mut output: impl Write,
+    ) -> io::Result<()> {
+        let line = format!("download: {self}");
+        if let Some(bar) = bar {
+            if !finished {
                 bar.set_message(line);
                 return Ok(());
             }
@@ -1974,22 +1932,78 @@ impl DownloadProgressReport<'_> {
     }
 }
 
-fn report_download_progress(last_report: &mut Instant, report: DownloadProgressReport<'_>) {
-    let now = Instant::now();
-    if !report.finished && now.duration_since(*last_report) < Duration::from_secs(1) {
-        return;
+struct TransferProgress {
+    bytes: AtomicU64,
+    retries: AtomicUsize,
+}
+
+// Sample on a clock so a stalled socket also updates the displayed rate.
+fn with_download_progress<E>(
+    initial: u64,
+    total_bytes: Option<u64>,
+    feedback: DownloadFeedback<'_>,
+    download: impl FnOnce(&TransferProgress) -> Result<(), E>,
+) -> Result<(), E> {
+    let progress = TransferProgress {
+        bytes: AtomicU64::new(initial),
+        retries: AtomicUsize::new(0),
+    };
+    if !feedback.tracks_progress() {
+        return download(&progress);
     }
-    emit_download_progress(
-        report.progress_reporter,
-        report.downloaded,
-        report.total_bytes,
-        report.elapsed,
-        report.finished,
-    );
-    if report.print_line {
-        let _ = report.write_line(io::stderr());
+    let initial_progress = DownloadProgress {
+        downloaded: initial,
+        total_bytes,
+        ..Default::default()
+    };
+    let bar = feedback.progress_bar(initial_progress);
+    feedback.report(initial_progress);
+    let counter = &progress;
+    let mut sample = (Instant::now(), initial);
+    thread::scope(|scope| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        scope.spawn(move || {
+            loop {
+                let finished = match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(()) => true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                let retries = counter.retries.load(Ordering::Relaxed);
+                let downloaded = counter.bytes.load(Ordering::Relaxed);
+                let rate = sample_download_rate(&mut sample, Instant::now(), downloaded);
+                let sample = DownloadProgress {
+                    downloaded,
+                    total_bytes,
+                    bytes_per_second: rate,
+                    retries,
+                };
+                if !finished {
+                    feedback.report(sample);
+                }
+                if feedback.shows_progress() {
+                    let _ = sample.write_line(bar.as_ref(), finished, io::stderr());
+                }
+                if finished {
+                    break;
+                }
+            }
+        });
+        let result = download(counter);
+        if result.is_ok() {
+            let _ = tx.send(());
+        }
+        result
+    })
+}
+
+fn sample_download_rate(sample: &mut (Instant, u64), now: Instant, bytes: u64) -> f64 {
+    let (previous, before) = std::mem::replace(sample, (now, bytes));
+    let elapsed = now.duration_since(previous);
+    if elapsed.is_zero() {
+        return 0.0;
     }
-    *last_report = now;
+    bytes.saturating_sub(before) as f64 / elapsed.as_secs_f64()
 }
 
 fn verify_sha256_file(path: &Path, expected_hex: &str) -> Result<()> {
@@ -2560,7 +2574,10 @@ mod tests {
         let start = || {
             super::new_download_progress_bar(
                 indicatif::ProgressDrawTarget::term_like(Box::new(term.clone())),
-                Some(524_288),
+                super::DownloadProgress {
+                    total_bytes: Some(524_288),
+                    ..Default::default()
+                },
             )
             .unwrap()
         };
@@ -2570,16 +2587,13 @@ mod tests {
         assert!(term.contents().trim().is_empty());
         let retry = start();
         let mut output = Vec::new();
-        super::DownloadProgressReport {
+        super::DownloadProgress {
             downloaded: 524_288,
             total_bytes: Some(524_288),
-            elapsed: Duration::from_secs(2),
-            finished: true,
-            progress_bar: Some(&retry),
-            print_line: true,
-            progress_reporter: None,
+            bytes_per_second: 256.0 * 1024.0,
+            retries: 0,
         }
-        .write_line(&mut output)
+        .write_line(Some(&retry), true, &mut output)
         .unwrap();
         drop(retry);
         assert!(term.contents().trim().is_empty());
@@ -2623,6 +2637,7 @@ mod tests {
         let pull = download_from_url(
             &url,
             None,
+            None,
             za_config::ProxyScope::Tool,
             DownloadExtractionMode::KeepArchive,
             DownloadFeedback::new(DownloadDisplay::Detailed, None),
@@ -2634,6 +2649,213 @@ mod tests {
         drop(pull);
         stop.store(true, Ordering::SeqCst);
         server.join().expect("join test server");
+    }
+
+    #[test]
+    fn download_rate_excludes_saved_bytes_and_tracks_slowdowns_and_stalls() {
+        let start = std::time::Instant::now();
+        let mut sample = (start, 100_000_000);
+        for (seconds, bytes, rate) in [
+            (1, 101_000_000, 1_000_000.0),
+            (2, 101_001_000, 1000.0),
+            (3, 101_001_000, 0.0),
+        ] {
+            assert_eq!(
+                super::sample_download_rate(
+                    &mut sample,
+                    start + Duration::from_secs(seconds),
+                    bytes
+                ),
+                rate
+            );
+        }
+    }
+
+    #[test]
+    fn stalled_download_reports_zero_speed_without_another_chunk() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let reporter = super::DownloadProgressReporter::new(
+            "codex",
+            Arc::new(move |_, event| {
+                tx.send(event).unwrap();
+            }),
+        );
+        // Simulate a resumed transfer that receives one chunk and then stalls.
+        let saved = 16_000_000;
+        super::with_download_progress(
+            saved,
+            Some(saved * 2),
+            DownloadFeedback::new(DownloadDisplay::Quiet, Some(&reporter)),
+            |progress| {
+                let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let initial = recv();
+                assert_eq!((initial.downloaded, initial.bytes_per_second), (saved, 0.0));
+                progress.bytes.fetch_add(65_536, Ordering::Relaxed);
+                let mut flowing = recv();
+                while flowing.downloaded == saved {
+                    flowing = recv();
+                }
+                assert!(flowing.bytes_per_second > 0.0);
+                let stalled = recv();
+                assert_eq!(stalled.downloaded, saved + 65_536);
+                assert_eq!(stalled.bytes_per_second, 0.0);
+                Ok::<(), ()>(())
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn request_deadline_is_retryable() {
+        let err = reqx::Error::DeadlineExceeded {
+            timeout_ms: 300_000,
+            method: "GET".parse().unwrap(),
+            uri: "https://example.test/asset".into(),
+        };
+        assert!(super::is_retryable_http_error(&err.into()));
+    }
+
+    #[test]
+    fn interrupted_download_reuses_verified_asset_ranges_on_next_run() {
+        use std::fs;
+        let root = super::unique_temp_dir("za-test-checkpoint").unwrap();
+        let checkpoint = root.join(".downloads/codex");
+        let size = 2 * 1024 * 1024;
+        let cutoff = 64 * 1024;
+        let payload: Vec<_> = (0..size).map(|n| (n % 251) as u8).collect();
+        let asset = root.join("expected");
+        fs::write(&asset, &payload).unwrap();
+        let digest = super::sha256_file(&asset).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/asset.tar.gz", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut probes = 0;
+            let mut resumed = false;
+            let mut received = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let (start, end) =
+                    parse_http_range_header(&read_http_request(&mut stream)).unwrap();
+                let body = &payload[start as usize..=end as usize];
+                let headers = [("Content-Range", format!("bytes {start}-{end}/{size}"))];
+                if (start, end) == (0, 0) {
+                    probes += 1;
+                    write_http_response(&mut stream, 206, &headers, body, Some(1));
+                } else if probes == 1 && start == 0 {
+                    write_http_response(
+                        &mut stream,
+                        206,
+                        &headers,
+                        &body[..cutoff],
+                        Some(body.len()),
+                    );
+                } else if probes == 1 && start == cutoff as u64 {
+                    // End this invocation after a real partial response.
+                    write_http_response(&mut stream, 403, &[], b"", Some(0));
+                } else {
+                    if probes == 2 {
+                        assert_eq!(start, cutoff as u64);
+                        resumed = true;
+                    }
+                    received += body.len();
+                    write_http_response(&mut stream, 206, &headers, body, Some(body.len()));
+                }
+                if resumed {
+                    break;
+                }
+            }
+            assert_eq!(received + cutoff, size);
+        });
+        let run = || {
+            download_from_url(
+                &url,
+                Some(&digest),
+                Some(&checkpoint),
+                za_config::ProxyScope::Tool,
+                DownloadExtractionMode::KeepArchive,
+                DownloadFeedback::new(DownloadDisplay::Quiet, None),
+            )
+        };
+        assert!(run().is_err());
+        assert!(checkpoint.is_dir());
+        let pull = run().unwrap();
+        server.join().unwrap();
+        assert_eq!(super::sha256_file(&pull.path).unwrap(), digest);
+        assert!(!checkpoint.exists());
+        super::unregister_temp_dir(&root);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_saved_ranges_are_discarded_before_install() {
+        let total = 2 * 1024 * 1024;
+        let plan = build_parallel_download_plan(total, true).unwrap();
+        let root = super::unique_temp_dir("za-test-corrupt").unwrap();
+        let path = root.join("codex");
+        let digest = "f".repeat(64);
+        let guard = super::DownloadCheckpoint::open(&path, &digest, plan)
+            .unwrap()
+            .unwrap();
+        for range in split_download_ranges(plan) {
+            std::fs::File::create(path.join(format!("{}-{}.part", range.start, range.end)))
+                .unwrap()
+                .set_len(range.end - range.start + 1)
+                .unwrap();
+        }
+        drop(guard);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/asset.tar.gz", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert_eq!(
+                parse_http_range_header(&read_http_request(&mut stream)),
+                Some((0, 0))
+            );
+            write_http_response(
+                &mut stream,
+                206,
+                &[("Content-Range", format!("bytes 0-0/{total}"))],
+                &[0],
+                Some(1),
+            );
+        });
+        let err = download_from_url(
+            &url,
+            Some(&digest),
+            Some(&path),
+            za_config::ProxyScope::Tool,
+            DownloadExtractionMode::KeepArchive,
+            DownloadFeedback::new(DownloadDisplay::Quiet, None),
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(err.to_string().contains("sha256 mismatch"));
+        assert!(!path.exists());
+        super::unregister_temp_dir(&root);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn checkpoint_is_exclusive_and_resets_for_a_different_digest() {
+        let root = super::unique_temp_dir("za-test-identity").unwrap();
+        let path = root.join("codex");
+        let plan = ParallelDownloadPlan {
+            total_bytes: 2_400_000,
+            parts: 2,
+        };
+        let open = |digest| super::DownloadCheckpoint::open(&path, digest, plan).unwrap();
+        let guard = open("first").unwrap();
+        let part = path.join("0-1199999.part");
+        std::fs::write(&part, b"partial").unwrap();
+        assert!(open("second").is_none());
+        drop(guard);
+        drop(open("first").unwrap());
+        assert!(part.exists());
+        drop(open("second").unwrap());
+        assert!(!part.exists());
+        super::unregister_temp_dir(&root);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2664,6 +2886,7 @@ mod tests {
 
         let server = thread::spawn(move || {
             let mut interrupted = None;
+            let mut interruptions = 0;
             let mut resumed = false;
             let mut full_requests = 0;
             while !server_stop.load(Ordering::SeqCst) {
@@ -2683,14 +2906,19 @@ mod tests {
                         let body = &server_payload[start as usize..=end as usize];
                         assert!(body.len() <= super::RANGE_REQUEST_BYTES as usize);
                         let mut bytes = body;
-                        if start != end && interrupted.is_none() {
-                            bytes = &body[..body.len() / 2];
-                            interrupted = Some((start + bytes.len() as u64, end));
-                        } else if let Some((offset, failed_end)) = interrupted
+                        if let Some((offset, failed_end)) = interrupted
                             && end == failed_end
                         {
                             assert_eq!(start, offset);
                             resumed = true;
+                        }
+                        if start != end
+                            && interruptions < 4
+                            && interrupted.is_none_or(|(_, failed_end)| end == failed_end)
+                        {
+                            bytes = &body[..body.len() / 2];
+                            interrupted = Some((start + bytes.len() as u64, end));
+                            interruptions += 1;
                         }
                         write_http_response(
                             &mut stream,
@@ -2708,11 +2936,13 @@ mod tests {
             }
             assert_eq!(full_requests, usize::from(ignore_range));
             assert_eq!(resumed, !ignore_range);
+            assert_eq!(interruptions, if ignore_range { 0 } else { 4 });
         });
 
         let url = format!("http://127.0.0.1:{}/artifact.tar.gz", addr.port());
         let pull = download_from_url(
             &url,
+            None,
             None,
             za_config::ProxyScope::Tool,
             DownloadExtractionMode::KeepArchive,

@@ -2,12 +2,23 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 
-fn receive<T>(rx: &Receiver<T>) -> Result<T> {
+fn receive<T>(rx: &Receiver<T>, idle_timeout: Option<Duration>) -> Result<T> {
+    let start = Instant::now();
     loop {
         ensure_not_interrupted()?;
         match rx.recv_timeout(INTERRUPT_POLL_INTERVAL) {
             Ok(value) => return Ok(value),
-            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Some(timeout) = idle_timeout
+                    && start.elapsed() >= timeout
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("no download data for {} seconds", timeout.as_secs()),
+                    )
+                    .into());
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => bail!("HTTP worker stopped unexpectedly"),
         }
     }
@@ -21,7 +32,7 @@ pub(super) fn wait_for<T: Send + 'static>(
     thread::spawn(move || {
         let _ = tx.send(operation());
     });
-    Ok(receive(&rx)??)
+    Ok(receive(&rx, None)??)
 }
 
 // Only the socket reader may still be blocked when the command unwinds.
@@ -30,7 +41,7 @@ pub(super) struct ResponseChunks(Receiver<reqx::Result<Vec<u8>>>);
 
 impl ResponseChunks {
     pub(super) fn next_chunk(&self) -> Result<Option<Vec<u8>>> {
-        let bytes = receive(&self.0)??;
+        let bytes = receive(&self.0, Some(Duration::from_secs(60)))??;
         Ok((!bytes.is_empty()).then_some(bytes))
     }
 }
