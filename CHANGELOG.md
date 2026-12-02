@@ -1,9 +1,18 @@
+## [0.1.111] - 2026-12-02
+
+### 🚀 Features
+
+- *(tool)* Resume interrupted downloads with a bounded checkpoint cache
 ## [0.1.110] - 2026-11-22
 
 ### 🐛 Bug Fixes
 
 - Suppress terminal key echo during progress and monitoring
 - *(tool)* Preserve line breaks in final results after terminal resize
+
+### ⚙️ Miscellaneous Tasks
+
+- Release za version 0.1.110
 ## [0.1.109] - 2026-11-19
 
 ### 🐛 Bug Fixes
